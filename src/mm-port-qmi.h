@@ -95,6 +95,8 @@ typedef enum {
     MM_PORT_QMI_FLAG_DEFAULT  = 0,
     MM_PORT_QMI_FLAG_WDS_IPV4 = 1,
     MM_PORT_QMI_FLAG_WDS_IPV6 = 2,
+    /* client bound to the second subscription of a dual SIM modem */
+    MM_PORT_QMI_FLAG_SECONDARY = 3,
 } MMPortQmiFlag;
 
 void     mm_port_qmi_allocate_client        (MMPortQmi            *self,
