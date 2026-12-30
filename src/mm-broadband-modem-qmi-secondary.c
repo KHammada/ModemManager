@@ -158,12 +158,17 @@ create_sim (MMIfaceModem        *self,
             gpointer             user_data)
 {
     g_autoptr(MmGdbusModemSkeleton) skeleton = NULL;
+    g_autofree gchar               *port = NULL;
 
     /* Lets clients tell which SIM this object is */
     g_object_get (self,
                   MM_IFACE_MODEM_DBUS_SKELETON, &skeleton,
                   NULL);
     mm_gdbus_modem_set_primary_sim_slot (MM_GDBUS_MODEM (skeleton), 2);
+    /* NetworkManager identifies modems by primary port name: sharing the first
+     * modem's name would make it act on the wrong one */
+    port = g_strdup_printf ("%s-sim2", mm_gdbus_modem_get_primary_port (MM_GDBUS_MODEM (skeleton)));
+    mm_gdbus_modem_set_primary_port (MM_GDBUS_MODEM (skeleton), port);
 
     iface_modem_parent->create_sim (self, callback, user_data);
 }

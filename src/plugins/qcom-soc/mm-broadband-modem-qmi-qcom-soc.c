@@ -24,9 +24,35 @@
 #include "ModemManager.h"
 #include "mm-log.h"
 #include "mm-iface-modem.h"
+#include "mm-iface-modem-location.h"
 #include "mm-broadband-modem-qmi-qcom-soc.h"
 
-G_DEFINE_TYPE (MMBroadbandModemQmiQcomSoc, mm_broadband_modem_qmi_qcom_soc, MM_TYPE_BROADBAND_MODEM_QMI)
+static void iface_modem_init          (MMIfaceModemInterface         *iface);
+static void iface_modem_location_init (MMIfaceModemLocationInterface *iface);
+
+G_DEFINE_TYPE_EXTENDED (MMBroadbandModemQmiQcomSoc, mm_broadband_modem_qmi_qcom_soc, MM_TYPE_BROADBAND_MODEM_QMI, 0,
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_LOCATION, iface_modem_location_init))
+
+/*****************************************************************************/
+/* On these modems the indications awaited by the loads below may never arrive,
+ * and the modem only appears after each one has timed out. */
+
+static void
+iface_modem_init (MMIfaceModemInterface *iface)
+{
+    iface->load_carrier_config = NULL;
+    iface->load_carrier_config_finish = NULL;
+}
+
+static void
+iface_modem_location_init (MMIfaceModemLocationInterface *iface)
+{
+    iface->load_supl_server = NULL;
+    iface->load_supl_server_finish = NULL;
+    iface->load_supported_assistance_data = NULL;
+    iface->load_supported_assistance_data_finish = NULL;
+}
 
 /*****************************************************************************/
 
