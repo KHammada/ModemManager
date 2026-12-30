@@ -68,6 +68,33 @@ is_secondary (MMSimQmi *self)
 
 /*****************************************************************************/
 
+/* With two active SIMs, the objects in the first modem's SIM slots include the
+ * second one, but its clients act on the first SIM: refuse to write to it */
+static gboolean
+abort_if_other_sim (MMSimQmi *self,
+                    GTask    *task)
+{
+    g_autoptr(MMBaseModem)  modem = NULL;
+    g_autoptr(MmGdbusModemSkeleton) skeleton = NULL;
+    guint                   slot_number = 0;
+
+    g_object_get (self,
+                  MM_BASE_SIM_MODEM,       &modem,
+                  MM_BASE_SIM_SLOT_NUMBER, &slot_number,
+                  NULL);
+    g_object_get (modem,
+                  MM_IFACE_MODEM_DBUS_SKELETON, &skeleton,
+                  NULL);
+    if (!slot_number || !skeleton || slot_number == mm_gdbus_modem_get_primary_sim_slot (MM_GDBUS_MODEM (skeleton)))
+        return FALSE;
+
+    g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                             "Not the SIM of this modem object, use the modem object of slot %u",
+                             slot_number);
+    g_object_unref (task);
+    return TRUE;
+}
+
 static gboolean
 ensure_qmi_client (GTask       *task,
                    MMSimQmi    *self,
@@ -1053,6 +1080,8 @@ set_preferred_networks (MMBaseSim *self,
     SetPreferredNetworksContext            *ctx;
 
     task = g_task_new (self, NULL, callback, user_data);
+    if (abort_if_other_sim (MM_SIM_QMI (self), task))
+        return;
     if (!ensure_qmi_client (task,
                             MM_SIM_QMI (self),
                             QMI_SERVICE_NAS, &client))
@@ -1285,6 +1314,8 @@ send_pin (MMBaseSim           *_self,
 
     self = MM_SIM_QMI (_self);
     task = g_task_new (self, NULL, callback, user_data);
+    if (abort_if_other_sim (self, task))
+        return;
 
     g_task_set_task_data (task, g_strdup (pin), g_free);
 
@@ -1454,6 +1485,8 @@ send_puk (MMBaseSim           *_self,
 
     self = MM_SIM_QMI (_self);
     task = g_task_new (self, NULL, callback, user_data);
+    if (abort_if_other_sim (self, task))
+        return;
 
     ctx = g_slice_new (UnblockPinContext);
     ctx->puk = g_strdup (puk);
@@ -1626,6 +1659,8 @@ change_pin (MMBaseSim           *_self,
 
     self = MM_SIM_QMI (_self);
     task = g_task_new (self, NULL, callback, user_data);
+    if (abort_if_other_sim (self, task))
+        return;
 
     ctx = g_slice_new (ChangePinContext);
     ctx->old_pin = g_strdup (old_pin);
@@ -1797,6 +1832,8 @@ enable_pin (MMBaseSim           *_self,
 
     self = MM_SIM_QMI (_self);
     task = g_task_new (self, NULL, callback, user_data);
+    if (abort_if_other_sim (self, task))
+        return;
 
     ctx = g_slice_new (EnablePinContext);
     ctx->pin = g_strdup (pin);
