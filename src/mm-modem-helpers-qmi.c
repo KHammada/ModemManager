@@ -2913,6 +2913,7 @@ mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
 gboolean
 mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,
                                          QmiMessageUimGetCardStatusOutput  *output,
+                                         gboolean                           secondary,
                                          MMModemLock                       *o_lock,
                                          QmiUimPinState                    *o_pin1_state,
                                          guint                             *o_pin1_retries,
@@ -2931,15 +2932,16 @@ mm_qmi_uim_get_card_status_output_parse (gpointer                           log_
     guint8       gw_primary_application_i = 0;
     MMModemLock  lock = MM_MODEM_LOCK_UNKNOWN;
 
-    /* This command supports MULTIPLE cards with MULTIPLE applications each. For our
-     * purposes, we're going to consider as the SIM to use the one identified as
-     * 'primary GW' exclusively. We don't really support Dual Sim Dual Standby yet. */
+    /* This command supports MULTIPLE cards with MULTIPLE applications each. The
+     * SIM to use is the one identified as 'primary GW', or as 'secondary GW' for
+     * the modem object of the second SIM; in the latter case the 'primary'
+     * variables below refer to the secondary session. */
 
     qmi_message_uim_get_card_status_output_get_card_status (
         output,
-        &index_gw_primary,
+        secondary ? NULL : &index_gw_primary,
         NULL, /* index_1x_primary */
-        NULL, /* index_gw_secondary */
+        secondary ? &index_gw_primary : NULL,
         NULL, /* index_1x_secondary */
         &cards,
         NULL);

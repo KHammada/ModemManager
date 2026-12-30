@@ -1523,6 +1523,7 @@ mm_base_modem_organize_ports (MMBaseModem *self,
     MMPortSerialAt *data_at_primary = NULL;
     MMPort *xmmrpc = NULL;
     GList *l;
+    gboolean data_supported;
     /* These lists don't keep full references, so they should be
      * g_list_free()-ed on error exits */
     g_autoptr(GList) data_at = NULL;
@@ -1693,9 +1694,13 @@ mm_base_modem_organize_ports (MMBaseModem *self,
     if (!secondary)
         secondary = backup_primary ? backup_primary : backup_secondary;
 
+    /* A modem object without data support, like the one of the second SIM,
+     * needs no data port */
+    data_supported = self->priv->data_net_supported || self->priv->data_tty_supported;
+
 #if defined WITH_QMI
     /* On QMI-based modems, we need to have at least a net port */
-    if (qmi && !data_net) {
+    if (qmi && data_supported && !data_net) {
         g_set_error_literal (error,
                              MM_CORE_ERROR,
                              MM_CORE_ERROR_FAILED,
@@ -1798,7 +1803,7 @@ mm_base_modem_organize_ports (MMBaseModem *self,
 
     /* Fail if we haven't added any single data port; this is probably a plugin
      * misconfiguration */
-    if (!self->priv->data) {
+    if (data_supported && !self->priv->data) {
         g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
                              "Failed to find a data port in the modem");
         return FALSE;
@@ -1806,12 +1811,14 @@ mm_base_modem_organize_ports (MMBaseModem *self,
 
 #if defined WITH_QMI
     if (qmi) {
-        /* The first item in the data list must be a net port, because
-         * QMI modems only expect net ports */
-        g_assert (MM_IS_PORT_NET (self->priv->data->data));
-        /* let the MMPortQmi know which net driver is being used, taken
-         * from the first item in the net port list */
-        g_list_foreach (qmi, (GFunc)mm_port_qmi_set_net_details, (gpointer) MM_PORT (self->priv->data->data));
+        if (data_supported) {
+            /* The first item in the data list must be a net port, because
+             * QMI modems only expect net ports */
+            g_assert (MM_IS_PORT_NET (self->priv->data->data));
+            /* let the MMPortQmi know which net driver is being used, taken
+             * from the first item in the net port list */
+            g_list_foreach (qmi, (GFunc)mm_port_qmi_set_net_details, (gpointer) MM_PORT (self->priv->data->data));
+        }
 
         g_list_foreach (qmi, (GFunc)g_object_ref, NULL);
         self->priv->qmi = g_steal_pointer (&qmi);

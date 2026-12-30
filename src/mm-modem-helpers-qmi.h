@@ -235,6 +235,7 @@ GArray *mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
 
 gboolean mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,
                                                   QmiMessageUimGetCardStatusOutput  *output,
+                                                  gboolean                           secondary,
                                                   MMModemLock                       *o_lock,
                                                   QmiUimPinState                    *o_pin1_state,
                                                   guint                             *o_pin1_retries,

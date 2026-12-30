@@ -95,9 +95,20 @@ typedef enum {
     MM_PORT_QMI_FLAG_DEFAULT  = 0,
     MM_PORT_QMI_FLAG_WDS_IPV4 = 1,
     MM_PORT_QMI_FLAG_WDS_IPV6 = 2,
-    /* client bound to the second subscription of a dual SIM modem */
-    MM_PORT_QMI_FLAG_SECONDARY = 3,
 } MMPortQmiFlag;
+
+/* Subscription the clients of a port are bound to, on modems with two active
+ * SIMs */
+typedef enum {
+    MM_PORT_QMI_SUBSCRIPTION_ANY = 0, /* not bound */
+    MM_PORT_QMI_SUBSCRIPTION_PRIMARY,
+    MM_PORT_QMI_SUBSCRIPTION_SECONDARY,
+} MMPortQmiSubscription;
+
+/* Binds the NAS, WMS and Voice clients of the port, both the ones already
+ * allocated and the ones allocated later on */
+void     mm_port_qmi_set_subscription       (MMPortQmi             *self,
+                                             MMPortQmiSubscription  subscription);
 
 void     mm_port_qmi_allocate_client        (MMPortQmi            *self,
                                              QmiService            service,

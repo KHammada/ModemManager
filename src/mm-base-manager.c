@@ -1061,6 +1061,11 @@ device_cleanup_step (GTask *task)
                                  MM_OPERATION_LOCK_REQUIRED,
                                  (GAsyncReadyCallback)cleanup_terse_ready,
                                  task);
+            if (mm_device_peek_secondary_modem (device))
+                mm_base_modem_terse (mm_device_peek_secondary_modem (device),
+                                     MM_OPERATION_LOCK_REQUIRED,
+                                     NULL,
+                                     NULL);
             return;
         }
 #endif
@@ -1290,6 +1295,14 @@ mm_base_manager_sync (MMBaseManager *self)
         modem = mm_device_peek_modem (MM_DEVICE (value));
 
         /* We just want to start the synchronization, we don't need the result */
+        if (modem) {
+            mm_base_modem_sync (modem,
+                                MM_OPERATION_LOCK_REQUIRED,
+                                (GAsyncReadyCallback)base_modem_sync_ready,
+                                NULL);
+        }
+
+        modem = mm_device_peek_secondary_modem (MM_DEVICE (value));
         if (modem) {
             mm_base_modem_sync (modem,
                                 MM_OPERATION_LOCK_REQUIRED,

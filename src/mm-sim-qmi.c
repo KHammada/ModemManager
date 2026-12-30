@@ -27,6 +27,7 @@
 #include <libmm-glib.h>
 
 #include "mm-broadband-modem-qmi.h"
+#include "mm-broadband-modem-qmi-secondary.h"
 #include "mm-log-object.h"
 #include "mm-sim-qmi.h"
 #include "mm-modem-helpers-qmi.h"
@@ -50,6 +51,20 @@ struct _MMSimQmiPrivate {
 
 static const guint16 mf_file_path[]  = { 0x3F00 };
 static const guint16 adf_file_path[] = { 0x3F00, 0x7FFF };
+
+/*****************************************************************************/
+
+/* Whether this is the SIM of the modem object of the second SIM, in slot 2 */
+static gboolean
+is_secondary (MMSimQmi *self)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self,
+                  MM_BASE_SIM_MODEM, &modem,
+                  NULL);
+    return MM_IS_BROADBAND_MODEM_QMI_SECONDARY (modem);
+}
 
 /*****************************************************************************/
 
@@ -143,7 +158,7 @@ uim_get_card_status_ready (QmiClientUim *client,
     output = qmi_client_uim_get_card_status_finish (client, res, &error);
     if (!output ||
         !qmi_message_uim_get_card_status_output_get_result (output, &error) ||
-        (!mm_qmi_uim_get_card_status_output_parse (self, output, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &error) &&
+        (!mm_qmi_uim_get_card_status_output_parse (self, output, is_secondary (self), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &error) &&
          (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED) ||
           g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_RETRY)))) {
         mm_obj_dbg (self, "sim not yet considered ready... retrying");
@@ -296,7 +311,9 @@ uim_read (MMSimQmi            *self,
     aid = g_array_new (FALSE, FALSE, sizeof (guint8)); /* empty AID */
     qmi_message_uim_read_transparent_input_set_session (
         input,
-        QMI_UIM_SESSION_TYPE_PRIMARY_GW_PROVISIONING,
+        (is_secondary (self) ?
+         QMI_UIM_SESSION_TYPE_SECONDARY_GW_PROVISIONING :
+         QMI_UIM_SESSION_TYPE_PRIMARY_GW_PROVISIONING),
         aid,
         NULL);
     g_array_unref (aid);
@@ -1187,7 +1204,9 @@ uim_verify_pin (MMSimQmi *self,
     aid = g_array_new (FALSE, FALSE, sizeof (guint8)); /* empty AID */
     qmi_message_uim_verify_pin_input_set_session (
         input,
-        QMI_UIM_SESSION_TYPE_CARD_SLOT_1,
+        (is_secondary (self) ?
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_2 :
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_1),
         aid,
         NULL);
     g_array_unref (aid);
@@ -1349,7 +1368,9 @@ uim_unblock_pin (MMSimQmi *self,
     aid = g_array_new (FALSE, FALSE, sizeof (guint8)); /* empty AID */
     qmi_message_uim_unblock_pin_input_set_session (
         input,
-        QMI_UIM_SESSION_TYPE_CARD_SLOT_1,
+        (is_secondary (self) ?
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_2 :
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_1),
         aid,
         NULL);
     g_array_unref (aid);
@@ -1519,7 +1540,9 @@ uim_change_pin (MMSimQmi *self,
     aid = g_array_new (FALSE, FALSE, sizeof (guint8)); /* empty AID */
     qmi_message_uim_change_pin_input_set_session (
         input,
-        QMI_UIM_SESSION_TYPE_CARD_SLOT_1,
+        (is_secondary (self) ?
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_2 :
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_1),
         aid,
         NULL);
     g_array_unref (aid);
@@ -1688,7 +1711,9 @@ uim_enable_pin (MMSimQmi *self,
     aid = g_array_new (FALSE, FALSE, sizeof (guint8)); /* empty AID */
     qmi_message_uim_set_pin_protection_input_set_session (
         input,
-        QMI_UIM_SESSION_TYPE_CARD_SLOT_1,
+        (is_secondary (self) ?
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_2 :
+         QMI_UIM_SESSION_TYPE_CARD_SLOT_1),
         aid,
         NULL);
     g_array_unref (aid);

@@ -470,6 +470,7 @@ if enable_qmi
   sources += files(
     'mm-bearer-qmi.c',
     'mm-broadband-modem-qmi.c',
+    'mm-broadband-modem-qmi-secondary.c',
     'mm-call-qmi.c',
     'mm-shared-qmi.c',
     'mm-sim-qmi.c',

@@ -57,6 +57,7 @@ struct _MMPortQmiPrivate {
     gboolean   in_progress;
     QmiDevice *qmi_device;
     GList     *services;
+    MMPortQmiSubscription subscription;
     gchar     *net_driver;
     gchar     *net_sysfs_path;
     guint      net_preallocated_links_requested;
@@ -269,6 +270,123 @@ mm_port_qmi_release_client (MMPortQmi     *self,
 
 /*****************************************************************************/
 
+/*****************************************************************************/
+/* Subscription binding */
+
+static gboolean
+service_has_subscription (QmiService service)
+{
+    return (service == QMI_SERVICE_NAS ||
+            service == QMI_SERVICE_WMS ||
+            service == QMI_SERVICE_VOICE);
+}
+
+static void
+bind_client (MMPortQmi           *self,
+             QmiClient           *client,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    guint8 id;
+
+    id = (self->priv->subscription == MM_PORT_QMI_SUBSCRIPTION_SECONDARY) ? 1 : 0;
+    mm_obj_dbg (self, "binding '%s' client to subscription %u...",
+                qmi_service_get_string (qmi_client_get_service (client)), id);
+
+    switch (qmi_client_get_service (client)) {
+    case QMI_SERVICE_NAS: {
+        g_autoptr(QmiMessageNasBindSubscriptionInput) input = NULL;
+
+        input = qmi_message_nas_bind_subscription_input_new ();
+        qmi_message_nas_bind_subscription_input_set_subscription (input, id, NULL);
+        qmi_client_nas_bind_subscription (QMI_CLIENT_NAS (client), input, 5, NULL, callback, user_data);
+        break;
+    }
+    case QMI_SERVICE_WMS: {
+        g_autoptr(QmiMessageWmsBindSubscriptionInput) input = NULL;
+
+        input = qmi_message_wms_bind_subscription_input_new ();
+        qmi_message_wms_bind_subscription_input_set_subscription (input, id, NULL);
+        qmi_client_wms_bind_subscription (QMI_CLIENT_WMS (client), input, 5, NULL, callback, user_data);
+        break;
+    }
+    case QMI_SERVICE_VOICE: {
+        g_autoptr(QmiMessageVoiceBindSubscriptionInput) input = NULL;
+
+        input = qmi_message_voice_bind_subscription_input_new ();
+        qmi_message_voice_bind_subscription_input_set_subscription (input, id, NULL);
+        qmi_client_voice_bind_subscription (QMI_CLIENT_VOICE (client), input, 5, NULL, callback, user_data);
+        break;
+    }
+    default:
+        g_assert_not_reached ();
+    }
+}
+
+static gboolean
+bind_client_finish (QmiClient     *client,
+                    GAsyncResult  *res,
+                    GError       **error)
+{
+    switch (qmi_client_get_service (client)) {
+    case QMI_SERVICE_NAS: {
+        g_autoptr(QmiMessageNasBindSubscriptionOutput) output = NULL;
+
+        output = qmi_client_nas_bind_subscription_finish (QMI_CLIENT_NAS (client), res, error);
+        return output && qmi_message_nas_bind_subscription_output_get_result (output, error);
+    }
+    case QMI_SERVICE_WMS: {
+        g_autoptr(QmiMessageWmsBindSubscriptionOutput) output = NULL;
+
+        output = qmi_client_wms_bind_subscription_finish (QMI_CLIENT_WMS (client), res, error);
+        return output && qmi_message_wms_bind_subscription_output_get_result (output, error);
+    }
+    case QMI_SERVICE_VOICE: {
+        g_autoptr(QmiMessageVoiceBindSubscriptionOutput) output = NULL;
+
+        output = qmi_client_voice_bind_subscription_finish (QMI_CLIENT_VOICE (client), res, error);
+        return output && qmi_message_voice_bind_subscription_output_get_result (output, error);
+    }
+    default:
+        g_assert_not_reached ();
+    }
+}
+
+static void
+bind_existing_client_ready (QmiClient    *client,
+                            GAsyncResult *res,
+                            MMPortQmi    *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!bind_client_finish (client, res, &error))
+        mm_obj_warn (self, "couldn't bind '%s' client to subscription: %s",
+                     qmi_service_get_string (qmi_client_get_service (client)), error->message);
+    g_object_unref (self);
+}
+
+void
+mm_port_qmi_set_subscription (MMPortQmi             *self,
+                              MMPortQmiSubscription  subscription)
+{
+    GList *l;
+
+    if (self->priv->subscription == subscription)
+        return;
+    self->priv->subscription = subscription;
+
+    for (l = self->priv->services; l; l = g_list_next (l)) {
+        ServiceInfo *info = l->data;
+
+        if (service_has_subscription (info->service))
+            bind_client (self, info->client,
+                         (GAsyncReadyCallback) bind_existing_client_ready,
+                         g_object_ref (self));
+    }
+}
+
+/*****************************************************************************/
+
 typedef struct {
     ServiceInfo *info;
 } AllocateClientContext;
@@ -292,6 +410,63 @@ mm_port_qmi_allocate_client_finish (MMPortQmi *self,
 }
 
 static void
+allocate_client_complete (GTask *task)
+{
+    MMPortQmi             *self;
+    AllocateClientContext *ctx;
+
+    self = g_task_get_source_object (task);
+    ctx  = g_task_get_task_data (task);
+
+    /* Move the service info to our internal list */
+    self->priv->services = g_list_prepend (self->priv->services, ctx->info);
+    ctx->info = NULL;
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+bind_new_client_ready (QmiClient    *client,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    MMPortQmi             *self;
+    AllocateClientContext *ctx;
+    GError                *error = NULL;
+
+    self = g_task_get_source_object (task);
+    ctx  = g_task_get_task_data (task);
+
+    if (bind_client_finish (client, res, &error)) {
+        allocate_client_complete (task);
+        return;
+    }
+
+    /* An unbound NAS client reports the first SIM, which is still better than
+     * losing SMS and calls because registration can't be queried. Unbound WMS
+     * or Voice clients would mix up both SIMs, so those fail. */
+    if (ctx->info->service == QMI_SERVICE_NAS) {
+        mm_obj_warn (self, "couldn't bind 'nas' client, registration will be the one of the first SIM: %s",
+                     error->message);
+        g_error_free (error);
+        allocate_client_complete (task);
+        return;
+    }
+
+    g_prefix_error (&error,
+                    "Couldn't bind client for service '%s': ",
+                    qmi_service_get_string (ctx->info->service));
+    if (self->priv->qmi_device)
+        qmi_device_release_client (self->priv->qmi_device,
+                                   ctx->info->client,
+                                   QMI_DEVICE_RELEASE_CLIENT_FLAGS_RELEASE_CID,
+                                   3, NULL, NULL, NULL);
+    g_clear_object (&ctx->info->client);
+    g_task_return_error (task, error);
+    g_object_unref (task);
+}
+
+static void
 allocate_client_ready (QmiDevice *qmi_device,
                        GAsyncResult *res,
                        GTask *task)
@@ -308,14 +483,17 @@ allocate_client_ready (QmiDevice *qmi_device,
                         "Couldn't create client for service '%s': ",
                         qmi_service_get_string (ctx->info->service));
         g_task_return_error (task, error);
-    } else {
-        /* Move the service info to our internal list */
-        self->priv->services = g_list_prepend (self->priv->services, ctx->info);
-        ctx->info = NULL;
-        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
     }
 
-    g_object_unref (task);
+    if (self->priv->subscription != MM_PORT_QMI_SUBSCRIPTION_ANY &&
+        service_has_subscription (ctx->info->service)) {
+        bind_client (self, ctx->info->client, (GAsyncReadyCallback) bind_new_client_ready, task);
+        return;
+    }
+
+    allocate_client_complete (task);
 }
 
 void

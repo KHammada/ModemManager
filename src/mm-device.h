@@ -114,6 +114,8 @@ GObject         *mm_device_peek_plugin          (MMDevice       *self);
 GObject         *mm_device_get_plugin           (MMDevice       *self);
 MMBaseModem     *mm_device_peek_modem           (MMDevice       *self);
 MMBaseModem     *mm_device_get_modem            (MMDevice       *self);
+/* Modem object of the second SIM, if any */
+MMBaseModem     *mm_device_peek_secondary_modem (MMDevice       *self);
 gboolean         mm_device_get_hotplugged       (MMDevice       *self);
 void             mm_device_reset_hotplugged     (MMDevice       *self);
 gboolean         mm_device_get_inhibited        (MMDevice       *self);

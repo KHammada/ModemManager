@@ -28,6 +28,10 @@
 #include "mm-log-object.h"
 #include "mm-daemon-enums-types.h"
 #include "mm-bind.h"
+#include "mm-iface-modem.h"
+#if defined WITH_QMI
+#include "mm-broadband-modem-qmi-secondary.h"
+#endif
 
 static void log_object_iface_init (MMLogObjectInterface *iface);
 
@@ -102,6 +106,14 @@ struct _MMDevicePrivate {
 
     /* Scheduled reprobe */
     guint reprobe_id;
+
+    /* Modem object for the second SIM of a dual SIM modem, and the pending
+     * search for it */
+    MMBaseModem  *secondary;
+    GCancellable *secondary_cancellable;
+    /* It follows the first object into and out of the enabled state */
+    gboolean      primary_enabled;
+    MMModemState  secondary_state;
 };
 
 /*****************************************************************************/
@@ -331,17 +343,18 @@ mm_device_ignore_port  (MMDevice       *self,
 /*****************************************************************************/
 
 static void
-unexport_modem (MMDevice *self)
+unexport_modem (MMDevice    *self,
+                MMBaseModem *modem)
 {
     gchar *path;
 
-    g_assert (MM_IS_BASE_MODEM (self->priv->modem));
+    g_assert (MM_IS_BASE_MODEM (modem));
     g_assert (G_IS_DBUS_OBJECT_MANAGER (self->priv->object_manager));
 
-    path = g_strdup (g_dbus_object_get_object_path (G_DBUS_OBJECT (self->priv->modem)));
+    path = g_strdup (g_dbus_object_get_object_path (G_DBUS_OBJECT (modem)));
     if (path != NULL) {
         g_dbus_object_manager_server_unexport (self->priv->object_manager, path);
-        g_object_set (self->priv->modem,
+        g_object_set (modem,
                       MM_BINDABLE_CONNECTION, NULL,
                       NULL);
         mm_obj_dbg (self, "unexported modem from path '%s'", path);
@@ -352,17 +365,18 @@ unexport_modem (MMDevice *self)
 /*****************************************************************************/
 
 static void
-export_modem (MMDevice *self)
+export_modem (MMDevice    *self,
+              MMBaseModem *modem)
 {
     g_autoptr(GDBusConnection) connection = NULL;
     g_autofree gchar *existing_path = NULL;
     g_autofree gchar *path = NULL;
 
-    g_assert (MM_IS_BASE_MODEM (self->priv->modem));
+    g_assert (MM_IS_BASE_MODEM (modem));
     g_assert (G_IS_DBUS_OBJECT_MANAGER (self->priv->object_manager));
 
     /* If modem not yet valid (not fully initialized), don't export it */
-    if (!mm_base_modem_get_valid (self->priv->modem)) {
+    if (!mm_base_modem_get_valid (modem)) {
         mm_obj_dbg (self, "modem not yet fully initialized");
         return;
     }
@@ -377,7 +391,7 @@ export_modem (MMDevice *self)
     }
 
     /* Don't export already exported modems */
-    g_object_get (self->priv->modem,
+    g_object_get (modem,
                   "g-object-path", &existing_path,
                   NULL);
     if (existing_path) {
@@ -387,14 +401,14 @@ export_modem (MMDevice *self)
 
     /* No outstanding port tasks, so if the modem is valid we can export it */
 
-    path = g_strdup_printf (MM_DBUS_MODEM_PREFIX "/%d", mm_base_modem_get_dbus_id (self->priv->modem));
-    g_object_set (self->priv->modem,
+    path = g_strdup_printf (MM_DBUS_MODEM_PREFIX "/%d", mm_base_modem_get_dbus_id (modem));
+    g_object_set (modem,
                   "g-object-path", path,
                   MM_BINDABLE_CONNECTION, connection,
                   NULL);
 
     g_dbus_object_manager_server_export (self->priv->object_manager,
-                                         G_DBUS_OBJECT_SKELETON (self->priv->modem));
+                                         G_DBUS_OBJECT_SKELETON (modem));
 
     mm_obj_dbg (self, " exported modem at path '%s'", path);
 }
@@ -445,8 +459,184 @@ mm_device_initialize_modem (MMDevice *self)
 /*****************************************************************************/
 
 static void
+secondary_operation_ready (MMBaseModem  *modem,
+                           GAsyncResult *res,
+                           gpointer      enable)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (enable ?
+        !mm_base_modem_enable_finish (modem, res, &error) :
+        !mm_base_modem_disable_finish (modem, res, &error))
+        mm_obj_warn (modem, "couldn't follow the state of the first modem object: %s", error->message);
+}
+
+static void
+secondary_follow_primary (MMDevice *self)
+{
+    MMModemState state = MM_MODEM_STATE_UNKNOWN;
+
+    g_object_get (self->priv->secondary,
+                  MM_IFACE_MODEM_STATE, &state,
+                  NULL);
+
+    if (self->priv->primary_enabled && state == MM_MODEM_STATE_DISABLED)
+        mm_base_modem_enable (self->priv->secondary,
+                              MM_OPERATION_LOCK_REQUIRED,
+                              (GAsyncReadyCallback) secondary_operation_ready,
+                              GINT_TO_POINTER (TRUE));
+    else if (!self->priv->primary_enabled && state >= MM_MODEM_STATE_ENABLED)
+        mm_base_modem_disable (self->priv->secondary,
+                               MM_OPERATION_LOCK_REQUIRED,
+                               MM_OPERATION_PRIORITY_DEFAULT,
+                               (GAsyncReadyCallback) secondary_operation_ready,
+                               GINT_TO_POINTER (FALSE));
+}
+
+static gboolean
+is_primary_enabled (MMDevice *self)
+{
+    MMModemState state = MM_MODEM_STATE_UNKNOWN;
+
+    g_object_get (self->priv->modem,
+                  MM_IFACE_MODEM_STATE, &state,
+                  NULL);
+    return state >= MM_MODEM_STATE_ENABLED;
+}
+
+static void
+primary_state_changed (MMBaseModem *modem,
+                       GParamSpec  *pspec,
+                       MMDevice    *self)
+{
+    gboolean enabled;
+
+    enabled = is_primary_enabled (self);
+    if (enabled == self->priv->primary_enabled)
+        return;
+    self->priv->primary_enabled = enabled;
+    secondary_follow_primary (self);
+}
+
+static void
+secondary_state_changed (MMBaseModem *modem,
+                         GParamSpec  *pspec,
+                         MMDevice    *self)
+{
+    MMModemState previous;
+
+    previous = self->priv->secondary_state;
+    g_object_get (modem,
+                  MM_IFACE_MODEM_STATE, &self->priv->secondary_state,
+                  NULL);
+    /* Ready for the first time, e.g. once its PIN has been sent */
+    if (self->priv->secondary_state == MM_MODEM_STATE_DISABLED &&
+        previous < MM_MODEM_STATE_DISABLED &&
+        g_dbus_object_get_object_path (G_DBUS_OBJECT (modem)))
+        secondary_follow_primary (self);
+}
+
+static void
+secondary_teardown_ready (MMBaseModem  *modem,
+                          GAsyncResult *res,
+                          gpointer      unused)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_teardown_ports_finish (modem, res, &error))
+        mm_obj_warn (modem, "tearing down ports failed: %s", error->message);
+    g_object_run_dispose (G_OBJECT (modem));
+    g_object_unref (modem);
+}
+
+static void
+remove_secondary (MMDevice *self)
+{
+    MMBaseModem *modem;
+
+    g_cancellable_cancel (self->priv->secondary_cancellable);
+    g_clear_object (&self->priv->secondary_cancellable);
+
+    modem = g_steal_pointer (&self->priv->secondary);
+    if (!modem)
+        return;
+
+    g_signal_handlers_disconnect_by_data (modem, self);
+    g_signal_handlers_disconnect_by_func (self->priv->modem, primary_state_changed, self);
+    if (self->priv->object_manager)
+        unexport_modem (self, modem);
+    g_cancellable_cancel (mm_base_modem_peek_cancellable (modem));
+    mm_base_modem_teardown_ports (modem,
+                                  (GAsyncReadyCallback) secondary_teardown_ready,
+                                  NULL);
+}
+
+static void
+secondary_valid (MMBaseModem *modem,
+                 GParamSpec  *pspec,
+                 MMDevice    *self)
+{
+    if (!mm_base_modem_get_valid (modem)) {
+        remove_secondary (self);
+        return;
+    }
+
+    export_modem (self, modem);
+    secondary_follow_primary (self);
+}
+
+#if defined WITH_QMI
+static void
+secondary_new_ready (GObject      *unused,
+                     GAsyncResult *res,
+                     MMDevice     *_self) /* full reference */
+{
+    g_autoptr(MMDevice)  self = _self;
+    g_autoptr(GError)    error = NULL;
+    MMBaseModem         *modem;
+
+    modem = mm_broadband_modem_qmi_secondary_new_finish (res, &error);
+    if (!modem) {
+        /* A cancelled search belongs to a modem that is already gone */
+        if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            mm_obj_warn (self, "couldn't create modem object for the second SIM: %s", error->message);
+        return;
+    }
+
+    mm_obj_msg (self, "creating modem object for the second SIM");
+    self->priv->secondary = modem;
+    self->priv->secondary_state = MM_MODEM_STATE_UNKNOWN;
+    self->priv->primary_enabled = is_primary_enabled (self);
+    g_signal_connect (modem, "notify::" MM_BASE_MODEM_VALID, G_CALLBACK (secondary_valid), self);
+    g_signal_connect (modem, "notify::" MM_IFACE_MODEM_STATE, G_CALLBACK (secondary_state_changed), self);
+    g_signal_connect (self->priv->modem, "notify::" MM_IFACE_MODEM_STATE, G_CALLBACK (primary_state_changed), self);
+    mm_base_modem_initialize (modem,
+                              MM_OPERATION_LOCK_REQUIRED,
+                              (GAsyncReadyCallback) initialize_ready,
+                              g_object_ref (self));
+}
+#endif
+
+static void
+find_secondary (MMDevice *self)
+{
+#if defined WITH_QMI
+    if (self->priv->secondary || self->priv->secondary_cancellable)
+        return;
+
+    self->priv->secondary_cancellable = g_cancellable_new ();
+    mm_broadband_modem_qmi_secondary_new (self->priv->modem,
+                                          self->priv->secondary_cancellable,
+                                          (GAsyncReadyCallback) secondary_new_ready,
+                                          g_object_ref (self));
+#endif
+}
+
+static void
 clear_modem (MMDevice *self)
 {
+    remove_secondary (self);
+
     if (self->priv->modem_valid_id) {
         g_signal_handler_disconnect (self->priv->modem, self->priv->modem_valid_id);
         self->priv->modem_valid_id = 0;
@@ -503,7 +693,8 @@ mm_device_remove_modem (MMDevice            *self,
         return;
     }
 
-    unexport_modem (self);
+    remove_secondary (self);
+    unexport_modem (self, self->priv->modem);
     g_cancellable_cancel (mm_base_modem_peek_cancellable (self->priv->modem));
     mm_base_modem_teardown_ports (self->priv->modem,
                                   (GAsyncReadyCallback)teardown_ports_ready,
@@ -517,7 +708,7 @@ void
 mm_device_remove_modem_quick (MMDevice *self)
 {
     if (self->priv->modem) {
-        unexport_modem (self);
+        unexport_modem (self, self->priv->modem);
         clear_modem (self);
     }
 }
@@ -578,9 +769,10 @@ modem_valid (MMBaseModem *modem,
          * It may happen that the initialization sequence fails because the
          * modem gets disconnected, and in that case we don't really need
          * to export it */
-        if (self->priv->modem)
-            export_modem (self);
-        else
+        if (self->priv->modem) {
+            export_modem (self, self->priv->modem);
+            find_secondary (self);
+        } else
             mm_obj_dbg (self, "not exporting modem; no longer available");
     }
 }
@@ -729,6 +921,12 @@ mm_device_peek_modem (MMDevice *self)
     return (self->priv->modem ?
             MM_BASE_MODEM (self->priv->modem) :
             NULL);
+}
+
+MMBaseModem *
+mm_device_peek_secondary_modem (MMDevice *self)
+{
+    return self->priv->secondary;
 }
 
 MMBaseModem *

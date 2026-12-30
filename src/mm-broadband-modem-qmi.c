@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 
 #include "mm-broadband-modem-qmi.h"
+#include "mm-broadband-modem-qmi-secondary.h"
 
 #include "ModemManager.h"
 #include <ModemManager-tags.h>
@@ -144,7 +145,6 @@ struct _MMBroadbandModemQmiPrivate {
     gboolean messaging_unsolicited_events_enabled;
     gboolean messaging_unsolicited_events_setup;
     guint messaging_event_report_indication_id;
-    QmiClient *messaging_secondary_wms;
 
     /* Location helpers */
     MMModemLocationSource enabled_sources;
@@ -920,6 +920,7 @@ unlock_required_uim_get_card_status_ready (QmiClientUim *client,
 
     if (!mm_qmi_uim_get_card_status_output_parse (self,
                                                   output,
+                                                  MM_IS_BROADBAND_MODEM_QMI_SECONDARY (self),
                                                   &lock,
                                                   NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                                                   &error)) {
@@ -1180,6 +1181,7 @@ unlock_retries_uim_get_card_status_ready (QmiClientUim *client,
 
     if (!mm_qmi_uim_get_card_status_output_parse (self,
                                                   output,
+                                                  MM_IS_BROADBAND_MODEM_QMI_SECONDARY (self),
                                                   &lock,
                                                   NULL, &pin1_retries, &puk1_retries,
                                                   NULL, &pin2_retries, &puk2_retries,
@@ -2829,6 +2831,7 @@ get_sim_lock_status_via_get_card_status_ready (QmiClientUim *client,
 
     if (!mm_qmi_uim_get_card_status_output_parse (self,
                                                   output,
+                                                  MM_IS_BROADBAND_MODEM_QMI_SECONDARY (self),
                                                   &lock,
                                                   &pin1_state, NULL, NULL, &pin2_state, NULL, NULL, NULL,
                                                   &error)) {
@@ -8316,15 +8319,12 @@ messaging_event_report_indication_cb (QmiClientNas *client,
             NULL)) {
         IndicationRawReadContext *ctx;
         QmiMessageWmsRawReadInput *input;
-        /* Storage indices of the second SIM would be taken for those of the
-         * first one, so never keep them: the message stays on the second SIM. */
-        gboolean secondary = (QmiClient *) client == self->priv->messaging_secondary_wms;
 
         ctx = g_slice_new (IndicationRawReadContext);
         ctx->self = g_object_ref (self);
         ctx->client = QMI_CLIENT_WMS (g_object_ref (client));
-        ctx->storage = secondary ? QMI_WMS_STORAGE_TYPE_NONE : storage;
-        ctx->memory_index = secondary ? SMS_PART_INVALID_INDEX : memory_index;
+        ctx->storage = storage;
+        ctx->memory_index = memory_index;
 
         input = qmi_message_wms_raw_read_input_new ();
         qmi_message_wms_raw_read_input_set_message_memory_storage_id (
@@ -8529,103 +8529,6 @@ messaging_enable_unsolicited_events_finish (MMIfaceModemMessaging *_self,
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
-/* Dual SIM dual standby: messages for the second SIM are only indicated to a
- * client bound to the second subscription. Failures are not errors, most
- * modems have no second subscription. */
-
-static void
-secondary_wms_release (MMBroadbandModemQmi *self)
-{
-    MMPortQmi *port;
-
-    if (!self->priv->messaging_secondary_wms)
-        return;
-
-    g_signal_handlers_disconnect_by_func (self->priv->messaging_secondary_wms,
-                                          messaging_event_report_indication_cb,
-                                          self);
-    g_clear_object (&self->priv->messaging_secondary_wms);
-
-    port = mm_broadband_modem_qmi_peek_port_qmi (self);
-    if (port)
-        mm_port_qmi_release_client (port, QMI_SERVICE_WMS, MM_PORT_QMI_FLAG_SECONDARY);
-}
-
-static void
-secondary_wms_bind_ready (QmiClientWms        *client,
-                          GAsyncResult        *res,
-                          MMBroadbandModemQmi *self)
-{
-    g_autoptr(QmiMessageWmsBindSubscriptionOutput) output = NULL;
-    g_autoptr(QmiMessageWmsSetEventReportInput)    input = NULL;
-    g_autoptr(GError)                              error = NULL;
-
-    output = qmi_client_wms_bind_subscription_finish (client, res, &error);
-    if (!output || !qmi_message_wms_bind_subscription_output_get_result (output, &error)) {
-        mm_obj_dbg (self, "no second subscription for messaging: %s", error->message);
-        secondary_wms_release (self);
-    } else if (self->priv->messaging_secondary_wms == QMI_CLIENT (client)) {
-        g_signal_connect_object (client,
-                                 "event-report",
-                                 G_CALLBACK (messaging_event_report_indication_cb),
-                                 self,
-                                 0);
-        input = qmi_message_wms_set_event_report_input_new ();
-        qmi_message_wms_set_event_report_input_set_new_mt_message_indicator (input, TRUE, NULL);
-        qmi_client_wms_set_event_report (client, input, 5, NULL, NULL, NULL);
-        mm_obj_msg (self, "listening for messages on the second subscription");
-    }
-    g_object_unref (self);
-}
-
-static void
-secondary_wms_allocate_ready (MMPortQmi           *port,
-                              GAsyncResult        *res,
-                              MMBroadbandModemQmi *self)
-{
-    g_autoptr(QmiMessageWmsBindSubscriptionInput) input = NULL;
-    g_autoptr(GError)                             error = NULL;
-    QmiClient                                    *client = NULL;
-
-    if (!mm_port_qmi_allocate_client_finish (port, res, &error) &&
-        !g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_EXISTS))
-        mm_obj_dbg (self, "couldn't allocate second WMS client: %s", error->message);
-    else
-        client = mm_port_qmi_peek_client (port, QMI_SERVICE_WMS, MM_PORT_QMI_FLAG_SECONDARY);
-
-    if (!client || self->priv->messaging_secondary_wms) {
-        g_object_unref (self);
-        return;
-    }
-
-    self->priv->messaging_secondary_wms = g_object_ref (client);
-    input = qmi_message_wms_bind_subscription_input_new ();
-    qmi_message_wms_bind_subscription_input_set_subscription (input, 1, NULL);
-    qmi_client_wms_bind_subscription (QMI_CLIENT_WMS (client),
-                                      input,
-                                      5,
-                                      NULL,
-                                      (GAsyncReadyCallback) secondary_wms_bind_ready,
-                                      self);
-}
-
-static void
-secondary_wms_setup (MMBroadbandModemQmi *self)
-{
-    MMPortQmi *port;
-
-    port = mm_broadband_modem_qmi_peek_port_qmi (self);
-    if (!port || self->priv->messaging_secondary_wms)
-        return;
-
-    mm_port_qmi_allocate_client (port,
-                                 QMI_SERVICE_WMS,
-                                 MM_PORT_QMI_FLAG_SECONDARY,
-                                 NULL,
-                                 (GAsyncReadyCallback) secondary_wms_allocate_ready,
-                                 g_object_ref (self));
-}
-
 static void
 ser_messaging_indicator_ready (QmiClientWms *client,
                                GAsyncResult *res,
@@ -8730,7 +8633,6 @@ parent_messaging_disable_unsolicited_events_ready (MMIfaceModemMessaging *_self,
     }
 
     /* Disable QMI indications */
-    secondary_wms_release (self);
     common_enable_disable_messaging_unsolicited_events (self, FALSE, task);
 }
 
@@ -8792,7 +8694,6 @@ parent_messaging_enable_unsolicited_events_ready (MMIfaceModemMessaging *_self,
     }
 
     /* Enable QMI indications */
-    secondary_wms_setup (self);
     common_enable_disable_messaging_unsolicited_events (self, TRUE, task);
 }
 
@@ -14608,8 +14509,9 @@ parent_enabling_started_ready (MMBroadbandModem *_self,
         mm_obj_dbg (self, "couldn't start parent enabling: %s", error->message);
     }
 
-    /* If the autoconnect check has already been done, we're finished */
-    if (self->priv->autoconnect_checked) {
+    /* If the autoconnect check has already been done, we're finished. The
+     * modem object of the second SIM never touches data. */
+    if (self->priv->autoconnect_checked || MM_IS_BROADBAND_MODEM_QMI_SECONDARY (self)) {
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
@@ -14764,6 +14666,16 @@ allocate_next_client (GTask *task)
 
     ctx = g_task_get_task_data (task);
 
+    /* The modem object of the second SIM only needs what it exposes */
+    while (MM_IS_BROADBAND_MODEM_QMI_SECONDARY (g_task_get_source_object (task)) &&
+           ctx->service_index < G_N_ELEMENTS (qmi_services) &&
+           qmi_services[ctx->service_index] != QMI_SERVICE_DMS &&
+           qmi_services[ctx->service_index] != QMI_SERVICE_NAS &&
+           qmi_services[ctx->service_index] != QMI_SERVICE_WMS &&
+           qmi_services[ctx->service_index] != QMI_SERVICE_UIM &&
+           qmi_services[ctx->service_index] != QMI_SERVICE_VOICE)
+        ctx->service_index++;
+
     if (ctx->service_index == G_N_ELEMENTS (qmi_services)) {
         parent_initialization_started (task);
         return;
@@ -14833,8 +14745,9 @@ initialization_open_port (GTask *task)
 
     ctx = g_task_get_task_data (task);
 
+    /* The data format belongs to the modem object with the net ports */
     mm_port_qmi_open (ctx->qmi,
-                      TRUE,
+                      !MM_IS_BROADBAND_MODEM_QMI_SECONDARY (g_task_get_source_object (task)),
                       NULL,
                       (GAsyncReadyCallback)qmi_port_open_ready,
                       task);
@@ -14903,6 +14816,10 @@ initialization_started (MMBroadbandModem *self,
         return;
     }
 
+    /* DMS UIM commands have no notion of the second SIM, use UIM sessions */
+    if (MM_IS_BROADBAND_MODEM_QMI_SECONDARY (self))
+        MM_BROADBAND_MODEM_QMI (self)->priv->dms_uim_deprecated = TRUE;
+
     initialization_reset_ports (task);
 }
 
@@ -14964,7 +14881,6 @@ dispose (GObject *object)
     self->priv->firmware_list = NULL;
 
     g_clear_object (&self->priv->current_firmware);
-    g_clear_object (&self->priv->messaging_secondary_wms);
 
     G_OBJECT_CLASS (mm_broadband_modem_qmi_parent_class)->dispose (object);
 }

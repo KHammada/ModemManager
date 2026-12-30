@@ -13661,10 +13661,20 @@ initialize_step (GTask *task)
                                             task);
         return;
 
-    case INITIALIZE_STEP_IFACE_SIMPLE:
-        if (ctx->self->priv->modem_state != MM_MODEM_STATE_FAILED)
+    case INITIALIZE_STEP_IFACE_SIMPLE: {
+        gboolean data_net = FALSE;
+        gboolean data_tty = FALSE;
+
+        g_object_get (ctx->self,
+                      MM_BASE_MODEM_DATA_NET_SUPPORTED, &data_net,
+                      MM_BASE_MODEM_DATA_TTY_SUPPORTED, &data_tty,
+                      NULL);
+        /* Without data support there's nothing to connect; leaving the
+         * interface out also keeps network managers away from the modem */
+        if (ctx->self->priv->modem_state != MM_MODEM_STATE_FAILED && (data_net || data_tty))
             mm_iface_modem_simple_initialize (MM_IFACE_MODEM_SIMPLE (ctx->self));
         ctx->step++;
+    }
        /* fall through */
 
     case INITIALIZE_STEP_LAST:
